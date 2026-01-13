@@ -1,0 +1,317 @@
+from neo4j import GraphDatabase
+import json
+import os
+import time
+
+# Neo4j Baglanti Bilgileri
+URI = "bolt://localhost:7687"
+AUTH = ("neo4j", "12344321")
+
+class MovieApp:
+    def __init__(self, uri, auth):
+        self.driver = None
+        self.connection_error = None
+        try:
+            self.driver = GraphDatabase.driver(uri, auth=auth)
+            self.driver.verify_connectivity()
+            print("Neo4j baglantisi basarili!")
+            time.sleep(1)
+        except Exception as e:
+            self.connection_error = str(e)
+            self.driver = None 
+        
+        self.selected_movie_title = None
+
+    def close(self):
+        if self.driver:
+            self.driver.close()
+
+    # --- 1. FILM ARA ---
+    def find_movies(self, search_term):
+        if not self.driver: return []
+        query = """
+        MATCH (m:Movie)
+        WHERE toLower(m.title) CONTAINS toLower($term)
+        RETURN m.title AS title, m.released AS released
+        ORDER BY m.title
+        """
+        try:
+            with self.driver.session() as session:
+                result = session.run(query, term=search_term)
+                return [{"title": record["title"], "year": record["released"]} for record in result]
+        except Exception as e:
+            print(f"Sorgu hatasi: {e}")
+            return []
+
+    # --- 2. DETAY GETIR ---
+    def get_movie_details(self, title):
+        if not self.driver: return None
+        query = """
+        MATCH (m:Movie {title: $title})
+        OPTIONAL MATCH (p:Person)-[:DIRECTED]->(m)
+        WITH m, collect(p.name) AS directors
+        OPTIONAL MATCH (p:Person)-[:ACTED_IN]->(m)
+        RETURN m.title AS title, m.released AS released, m.tagline AS tagline,
+               directors, collect(p.name)[0..5] AS actors
+        """
+        try:
+            with self.driver.session() as session:
+                result = session.run(query, title=title)
+                record = result.single()
+                if record:
+                    return {
+                        "title": record["title"],
+                        "year": record["released"],
+                        "tagline": record["tagline"],
+                        "directors": record["directors"],
+                        "actors": record["actors"]
+                    }
+                return None
+        except Exception as e:
+            print(f"Detay hatasi: {e}")
+            return None
+
+    # --- 3. JSON OLUSTUR ---
+    def create_graph_json(self, title):
+        if not self.driver: return
+        query = """
+        MATCH (m:Movie {title: $title})
+        OPTIONAL MATCH (p:Person)-[r:ACTED_IN|DIRECTED]->(m)
+        RETURN m, p, type(r) AS rel_type
+        """
+        try:
+            with self.driver.session() as session:
+                result = session.run(query, title=title)
+                nodes = []
+                links = []
+                added_node_ids = set()
+
+                for record in result:
+                    movie = record["m"]
+                    person = record["p"]
+                    rel_type = record["rel_type"]
+
+                    if movie and movie.element_id not in added_node_ids:
+                        nodes.append({
+                            "id": movie.element_id,
+                            "label": "Movie",
+                            "properties": {"title": movie["title"], "year": movie["released"]}
+                        })
+                        added_node_ids.add(movie.element_id)
+
+                    if person and person.element_id not in added_node_ids:
+                        nodes.append({
+                            "id": person.element_id,
+                            "label": "Person",
+                            "properties": {"name": person["name"]}
+                        })
+                        added_node_ids.add(person.element_id)
+
+                    if person and movie:
+                        links.append({
+                            "source": person.element_id,
+                            "target": movie.element_id,
+                            "type": rel_type
+                        })
+
+                if not nodes:
+                    print("\nVeri bulunamadi veya JSON olusturulamadi.")
+                    return
+
+                if not os.path.exists("exports"):
+                    os.makedirs("exports")
+                
+                file_path = "exports/graph.json"
+                with open(file_path, "w", encoding="utf-8") as f:
+                    json.dump({"nodes": nodes, "links": links}, f, indent=4, ensure_ascii=False)
+                
+                print(f"\n[BASARILI] '{title}' icin graph.json olusturuldu: {file_path}")
+
+        except Exception as e:
+            print(f"JSON olusturma hatasi: {e}")
+
+    # --- 4. YENI FILM EKLE ---
+    def add_movie(self, title, year, tagline):
+        if not self.driver: return False
+        
+        # MERGE: Varsa kullan, yoksa yarat (Daha guvenli)
+        query = """
+        MERGE (m:Movie {title: $title})
+        ON CREATE SET m.released = $year, m.tagline = $tagline
+        RETURN m.title AS title
+        """
+        try:
+            with self.driver.session() as session:
+                session.run(query, title=title, year=year, tagline=tagline)
+                return True
+        except Exception as e:
+            print(f"Film ekleme hatasi: {e}")
+            return False
+
+    # --- 4.1 YONETMEN EKLE (YENI) ---
+    def add_director_to_movie(self, movie_title, director_name):
+        if not self.driver: return False
+        query = """
+        MATCH (m:Movie {title: $movie_title})
+        MERGE (p:Person {name: $director_name})
+        MERGE (p)-[:DIRECTED]->(m)
+        """
+        try:
+            with self.driver.session() as session:
+                session.run(query, movie_title=movie_title, director_name=director_name)
+                return True
+        except Exception as e:
+            print(f"Yonetmen ekleme hatasi: {e}")
+            return False
+
+    # --- 4.2 OYUNCU EKLE (YENI) ---
+    def add_actor_to_movie(self, movie_title, actor_name, role):
+        if not self.driver: return False
+        query = """
+        MATCH (m:Movie {title: $movie_title})
+        MERGE (p:Person {name: $actor_name})
+        MERGE (p)-[:ACTED_IN {roles: [$role]}]->(m)
+        """
+        try:
+            with self.driver.session() as session:
+                session.run(query, movie_title=movie_title, actor_name=actor_name, role=role)
+                return True
+        except Exception as e:
+            print(f"Oyuncu ekleme hatasi: {e}")
+            return False
+
+# --- EKRAN TEMIZLEME ---
+def clear_screen():
+    os.system('cls' if os.name == 'nt' else 'clear')
+
+# --- ANA PROGRAM ---
+def main():
+    clear_screen()
+    print("Sistem baslatiliyor...")
+    app = MovieApp(URI, AUTH)
+    
+    if not app.driver:
+        print("\n" + "!"*50)
+        print("KRITIK HATA: Veritabani Baglantisi Kurulamadi!")
+        print(f"\nSebep: {app.connection_error}")
+        print("!"*50)
+        input("\nCikis icin Enter'a basin...")
+        return
+
+    current_movies_list = [] 
+
+    while True:
+        clear_screen()
+        print("==========================================")
+        print("          NEO4J FILM UYGULAMASI")
+        print("==========================================")
+        print("1. Film Ara")
+        print("2. Film Detayi Goster")
+        print("3. Secili Film icin graph.json Olustur")
+        print("4. YENI FILM ve KADRO EKLE")   
+        print("5. Cikis")
+        print("------------------------------------------")
+        
+        choice = input("Seciminiz (1-5): ")
+
+        # --- 1. FILM ARA ---
+        if choice == '1':
+            search_term = input("\nAranacak film adi: ").strip()
+            if search_term:
+                movies = app.find_movies(search_term)
+                if not movies:
+                    print(f"\n '{search_term}' bulunamadi.")
+                    current_movies_list = []
+                else:
+                    current_movies_list = movies
+                    print(f"\n Toplam {len(movies)} film bulundu:")
+                    for i, movie in enumerate(movies, 1):
+                        print(f"   {i}) {movie['title']} ({movie['year']})")
+
+        # --- 2. DETAY ---
+        elif choice == '2':
+            if not current_movies_list:
+                print("\n Once arama yapmalisiniz (1).")
+            else:
+                print("\n--- MEVCUT LISTE ---")
+                for i, movie in enumerate(current_movies_list, 1):
+                    print(f"   {i}) {movie['title']} ({movie['year']})")
+                print("--------------------")
+
+                try:
+                    secim_str = input(f"\nFilm numarasi (1-{len(current_movies_list)}): ")
+                    sel_idx = int(secim_str) - 1
+                    if 0 <= sel_idx < len(current_movies_list):
+                        app.selected_movie_title = current_movies_list[sel_idx]["title"]
+                        details = app.get_movie_details(app.selected_movie_title)
+                        if details:
+                            print("\n" + "*"*40)
+                            print(f"FILM: {details['title']} ({details['year']})")
+                            print("*"*40)
+                            print(f"Tagline:     {details.get('tagline', '-')}")
+                            print(f"Yonetmenler: {', '.join(details['directors'])}")
+                            print(f"Oyuncular:   {', '.join(details['actors'])}")
+                            print("*"*40)
+                    else: print("\n Hatali secim.")
+                except ValueError: print("\n Sadece sayi giriniz.")
+
+        # --- 3. JSON ---
+        elif choice == '3':
+            if app.selected_movie_title:
+                app.create_graph_json(app.selected_movie_title)
+            else:
+                print("\n Once bir film seciniz (1 -> 2).")
+
+        # --- 4. FILM VE KADRO EKLE (GUNCELLENDI) ---
+        elif choice == '4':
+            print("\n--- ADIM 1: FILM BILGILERI ---")
+            new_title = input("Film Adi: ").strip()
+            if new_title:
+                while True:
+                    try:
+                        new_year = int(input("Yapim Yili: ").strip())
+                        break
+                    except ValueError: print("Lutfen yil icin sayi girin.")
+                
+                new_tagline = input("Slogan (Opsiyonel): ").strip()
+                
+                if app.add_movie(new_title, new_year, new_tagline):
+                    print(f"\n[BASARILI] '{new_title}' olusturuldu.")
+                    
+                    # YONETMEN EKLEME DONGUSU
+                    while True:
+                        ask_dir = input("\nYonetmen eklemek ister misiniz? (e/h): ").lower()
+                        if ask_dir == 'e':
+                            d_name = input("Yonetmen Adi: ").strip()
+                            if d_name:
+                                app.add_director_to_movie(new_title, d_name)
+                                print(f" -> {d_name} yonetmen olarak eklendi.")
+                        else:
+                            break
+                    
+                    # OYUNCU EKLEME DONGUSU
+                    while True:
+                        ask_act = input("\nOyuncu eklemek ister misiniz? (e/h): ").lower()
+                        if ask_act == 'e':
+                            a_name = input("Oyuncu Adi: ").strip()
+                            a_role = input("Rolu (Karakter Adi): ").strip()
+                            if a_name:
+                                app.add_actor_to_movie(new_title, a_name, a_role)
+                                print(f" -> {a_name} ({a_role}) olarak eklendi.")
+                        else:
+                            break
+                    
+                    print("\n ISLEM TAMAMLANDI! Ana menuye donuluyor.")
+
+        # --- 5. CIKIS ---
+        elif choice == '5':
+            app.close()
+            break
+        
+        else:
+            print("\n Gecersiz secenek.")
+
+        input("\nDevam etmek icin Enter'a basin...")
+
+if __name__ == "__main__":
+    main()
